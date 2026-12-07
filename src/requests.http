@@ -1,0 +1,7 @@
+@host = http://localhost:5019
+
+### Which build is running, and where
+GET {{host}}/version
+
+### Is this build fit to receive traffic
+GET {{host}}/health

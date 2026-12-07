@@ -1,0 +1,126 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+
+# Jobs get read access to the code and nothing else, unless a job asks for more.
+permissions:
+  contents: read
+
+# One release at a time. A second run must not overwrite staging while the first
+# waits for approval, or the approval would swap in a build nobody looked at.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RG: ${{ vars.RESOURCE_GROUP }}
+  APP: ${{ vars.APP_NAME }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # Each action is pinned to a commit. A tag can be moved, a commit cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      # STEP 1: one version per run, so each environment can say which code it runs.
+      - id: version
+        run: echo "version=$GITHUB_RUN_NUMBER-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # STEP 2: build once. Later jobs deploy this zip and never build again.
+      # A real pipeline also runs the tests here, and stops if one fails.
+      - name: Publish
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dotnet publish src -c Release -o publish \
+            -p:InformationalVersion="$VERSION" \
+            -p:IncludeSourceRevisionInInformationalVersion=false
+          cd publish && zip -qr ../app.zip .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: app.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  staging:
+    needs: build
+    runs-on: ubuntu-24.04
+    # STEP 3: the environment decides the secrets, the rules and the token's subject.
+    environment:
+      name: staging
+      url: ${{ vars.APP_URL }}
+    # id-token lets this job ask GitHub for a signed token about itself.
+    permissions:
+      id-token: write
+    env:
+      CHECK_STEP: STEP 6
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app
+
+      # STEP 4: trade GitHub's token for a short-lived Azure token. No password is stored.
+      - &login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # STEP 5: deploy to the staging slot, which customers do not use.
+      - name: Deploy to the staging slot
+        run: |
+          az webapp deploy --resource-group "$RG" --name "$APP" --slot staging \
+            --src-path app.zip --type zip --output none
+
+      # STEP 6: the gate. This exact version must be running and healthy.
+      - &check
+        name: Check version and health
+        env:
+          BASE_URL: ${{ vars.APP_URL }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          for attempt in {1..18}; do
+            running=$(curl -s -m 10 "$BASE_URL/version" | jq -r .version) || running=none
+            health=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$BASE_URL/health") || health=none
+            echo "$CHECK_STEP: attempt $attempt, want $VERSION, running $running, health $health"
+            if [[ $running == "$VERSION" && $health == 200 ]]; then exit 0; fi
+            sleep 10
+          done
+          echo "::error::$CHECK_STEP: version $VERSION is not running and healthy"
+          exit 1
+
+  production:
+    needs: [build, staging]
+    runs-on: ubuntu-24.04
+    # The job waits here for a reviewer. Until then it gets no secret and no token.
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    permissions:
+      id-token: write
+    env:
+      CHECK_STEP: STEP 11
+    steps:
+      # STEP 9: the same login step, but this environment gives another identity.
+      - *login
+
+      # STEP 10: swap the tested copy into production. Nothing is built or uploaded.
+      - name: Swap staging into production
+        run: |
+          az webapp deployment slot swap --resource-group "$RG" --name "$APP" \
+            --slot staging --target-slot production
+
+      # STEP 11: check what customers now get.
+      - *check
